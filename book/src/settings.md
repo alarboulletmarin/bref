@@ -53,9 +53,10 @@ Links, tags, the selection, the pills, the active pane's ring and the colours of
 
 - **Theme's**: the accent each theme comes with. The default.
 - **Eight swatches**: red, orange, yellow, green, teal, blue, purple and pink. A click, or `Left` and `Right` on the row, applies one at once.
-- **Any colour**: type it in the field under the swatches, as `#rrggbb` or `#rgb`, then `Enter`. A swatch beside the field shows what you typed. Something that is not a colour (`red`, `#12`) is refused, and the row says so. `Esc` puts the kept colour back.
+- **Any colour**: type it in the field under the swatches, as `#rrggbb` or `#rgb`, then `Enter`. A swatch beside the field shows what you typed. Something that is not a colour (`red`, `#12`) is refused, and the row says so. `Esc` puts the kept colour back. `Enter` in an empty field goes back to the theme's accent.
 - **One accent for every theme**: it stays when you change the theme.
-- **Kept readable**: each theme makes the accent reach 4.5:1 on its page, as it does for its own. So the colour shown can be a little lighter or darker than the one you typed (a pale yellow on Bref Light). The row then shows both, and says why. When the selection, an open row and a commented passage would look alike, Bref uses the nearest shade of the same hue that tells them apart.
+- **Kept readable**: each theme makes the accent reach 4.5:1 on its page, as it does for its own. So the colour shown is often lighter or darker than the one chosen, the swatches included. When a colour of your own (not one of the swatches) is shown visibly otherwise (a pale yellow on Bref Light), the row shows both and says why.
+- **Told apart**: when the selection, an open row and a commented passage would look alike, or links and tags would look like the text (black on a light theme), Bref uses the nearest lightness of the colour that tells them apart; failing that, the same hue more or less vivid, and only then black or white. On Solarized Dark, whose text is a mid-grey, no shade of a grey does both: the tints stay apart, and links keep their underline and tags their ground.
 - The colours of diagrams, highlights and callouts are their own, and do not change with the accent.
 
 **The look.** The window is a warm ground, a little darker than the page in every theme. The note, the panel and the right dock lie on it as rounded sheets, eight pixels apart. Page titles are in a serif, while note titles follow your font.
