@@ -105,6 +105,10 @@ impl Shell {
                 this.keep(config::File::Settings, &this.prefs.to_text(), cx);
             }
             this.restyle(window, cx);
+            // The accent's field on the settings page follows the preview, the choice and Escape alike.
+            if setting == Setting::Accent {
+                this.show_accent(window, cx);
+            }
         })
         .detach();
         window.focus(&palette.focus_handle(cx));
