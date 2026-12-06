@@ -227,7 +227,9 @@ fn an_accent_over_any_theme(cx: &mut TestAppContext) {
     let accent = |cx: &mut gpui::VisualTestContext| shell.read_with(cx, |s, _| s.prefs.accent.clone());
     let typed = |cx: &mut gpui::VisualTestContext| shell.read_with(cx, |s, cx| s.settings.accent.as_ref().unwrap().read(cx).text().to_string());
     let own = shell.read_with(cx, |s, _| s.theme.accent);
-    assert!(cx.debug_bounds("settings-accent-said").is_none(), "nothing to say with the theme's accent");
+    // gpui 0.2.2 keeps an element's debug bounds after it is no longer drawn: what the row says is read from the shell.
+    let note = |cx: &mut gpui::VisualTestContext| shell.read_with(cx, |s, _| s.accent_note());
+    assert_eq!(note(cx), None, "nothing to say with the theme's accent");
 
     // A preset clicked: saved, applied at once, shown in the field.
     let at = cx.debug_bounds("settings-accent-#0090ff").expect("the blue swatch").center();
@@ -251,6 +253,20 @@ fn an_accent_over_any_theme(cx: &mut TestAppContext) {
     assert!(config::load(config::File::Settings).contains("accent=#ff8800\n"));
     assert!(cx.update(|window, cx| shell.read(cx).settings.focus.is_focused(window)), "Enter gives the keys back to the page");
 
+    // A colour typed and not entered stays while another setting changes, the theme itself included.
+    cx.simulate_click(field, gpui::Modifiers::none());
+    shell.update(cx, |s, cx| s.settings.accent.as_ref().unwrap().update(cx, |f, cx| f.select_all(cx)));
+    cx.simulate_input("#3a7");
+    shell.update_in(cx, |s, window, cx| {
+        window.focus(&s.settings.focus);
+        s.set_prefs(|p| p.theme = "Nord".into(), window, cx);
+    });
+    settle(cx);
+    assert_eq!(typed(cx), "#3a7", "the draft is kept");
+    shell.update_in(cx, |s, window, cx| s.set_prefs(|p| p.theme = "Bref Light".into(), window, cx));
+    settle(cx);
+    assert_eq!((typed(cx), accent(cx)), ("#3a7".to_string(), "#ff8800".to_string()), "still a draft, nothing saved");
+
     // A word is no colour: refused and said, nothing saved; Escape puts the kept accent back.
     cx.simulate_click(field, gpui::Modifiers::none());
     shell.update(cx, |s, cx| s.settings.accent.as_ref().unwrap().update(cx, |f, cx| f.select_all(cx)));
@@ -258,11 +274,28 @@ fn an_accent_over_any_theme(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     settle(cx);
     assert_eq!(accent(cx), "#ff8800", "nothing saved");
-    assert!(shell.read_with(cx, |s, _| s.settings.accent_bad) && cx.debug_bounds("settings-accent-said").is_some(), "said in the row");
+    assert!(shell.read_with(cx, |s, _| s.settings.accent_bad) && note(cx).is_some_and(|n| n.starts_with("Pas une couleur")), "said in the row");
     cx.simulate_keystrokes("escape");
     settle(cx);
     assert_eq!(typed(cx), "#ff8800");
-    assert!(!shell.read_with(cx, |s, _| s.settings.accent_bad));
+    assert!(!shell.read_with(cx, |s, _| s.settings.accent_bad), "the refusal is gone with Escape");
+
+    // Enter in an empty field (or one holding a lone `#`): the theme's own accent, the keys back on the page.
+    cx.simulate_click(field, gpui::Modifiers::none());
+    shell.update(cx, |s, cx| s.settings.accent.as_ref().unwrap().update(cx, |f, cx| f.set("#", cx)));
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(accent(cx), "", "an empty field is the theme's accent");
+    assert_eq!(typed(cx), "", "and the field is emptied, not left with its `#`");
+    assert!(cx.update(|window, cx| shell.read(cx).settings.focus.is_focused(window)), "the keys back on the page");
+
+    // A preset may be moved by the theme to read, and nothing is said about it.
+    let at = cx.debug_bounds("settings-accent-#12a594").expect("the teal swatch").center();
+    cx.simulate_click(at, gpui::Modifiers::none());
+    settle(cx);
+    assert_eq!(accent(cx), "#12a594");
+    assert_ne!(shell.read_with(cx, |s, _| crate::ui::theme::hex(s.theme.accent)), "#12a594", "moved on Bref Light");
+    assert_eq!(note(cx), None, "no note for a preset");
 
     // A pale yellow cannot be read on Bref Light as it is: shown darker, and the row says which.
     cx.simulate_click(field, gpui::Modifiers::none());
@@ -272,7 +305,26 @@ fn an_accent_over_any_theme(cx: &mut TestAppContext) {
     settle(cx);
     let shown = shell.read_with(cx, |s, _| crate::ui::theme::hex(s.theme.accent));
     assert_ne!(shown, "#ffff99");
-    assert!(cx.debug_bounds("settings-accent-said").is_some(), "the colour shown is said");
+    assert_eq!(note(cx), Some(format!("Affichée en {shown}, pour que liens et tags se lisent sur ce thème et se distinguent du texte.")), "the colour shown is said");
+    // In a narrow window, the (French) note wraps inside its row: more lines than in a wide window, none past the row.
+    let one_line = cx.debug_bounds("settings-accent-said").unwrap().size.height;
+    cx.simulate_resize(gpui::size(px(420.), px(700.)));
+    settle(cx);
+    let (said, row) = (cx.debug_bounds("settings-accent-said").unwrap(), cx.debug_bounds("settings-row-accent").unwrap());
+    assert!(said.right() <= row.right() + px(0.5) && said.left() >= row.left(), "the note {said:?} stays in its row {row:?}");
+    assert!(said.size.height >= one_line * 1.8, "it wraps rather than running out: {said:?}, one line {one_line:?}");
+    cx.simulate_resize(gpui::size(px(1200.), px(700.)));
+    settle(cx);
+
+    // A colour of one's own that the theme only nudges to read (a blue a step darker): nothing said.
+    let field = cx.debug_bounds("settings-accent-field").unwrap().center();
+    cx.simulate_click(field, gpui::Modifiers::none());
+    shell.update(cx, |s, cx| s.settings.accent.as_ref().unwrap().update(cx, |f, cx| f.select_all(cx)));
+    cx.simulate_input("#3e63dd");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(accent(cx), "#3e63dd");
+    assert_eq!(note(cx), None, "a small shift is not worth a line");
 
     // From the keys: Enter goes to the next choice, the theme's own first when the accent is none of the presets.
     shell.update(cx, |s, _| s.settings.sel = Some(Row::Accent));
@@ -293,10 +345,21 @@ fn an_accent_over_any_theme(cx: &mut TestAppContext) {
     };
     choose(cx, "up");
     assert_eq!(accent(cx), "", "the theme's own, previewed");
+    assert_eq!(typed(cx), "", "the field follows the preview");
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert_eq!(accent(cx), "#e5484d", "Escape: the one before");
+    assert_eq!(typed(cx), "#e5484d", "and the field with it");
     choose(cx, "up enter");
     assert_eq!(accent(cx), "");
     assert_eq!(shell.read_with(cx, |s, _| s.theme.accent), own);
+    // The field shows the change made from the palette: Enter in it does not bring the old colour back.
+    settle(cx);
+    assert_eq!(typed(cx), "");
+    let field = cx.debug_bounds("settings-accent-field").unwrap().center();
+    cx.simulate_click(field, gpui::Modifiers::none());
+    assert!(cx.update(|window, cx| shell.read(cx).settings.accent.as_ref().unwrap().focus_handle(cx).is_focused(window)), "typing in the field");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(accent(cx), "", "still the theme's own");
 }

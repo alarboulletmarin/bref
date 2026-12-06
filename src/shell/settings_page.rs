@@ -348,6 +348,7 @@ impl Shell {
             self.restyle(window, cx);
         }
         self.prepare_settings(window, cx);
+        self.show_accent(window, cx);
         if let Some(section) = section {
             self.settings.section = section;
             self.settings.sel = None;
@@ -402,7 +403,15 @@ impl Shell {
                             accent.update(cx, |f, cx| f.set(&this.prefs.accent, cx));
                             window.focus(&this.settings.focus);
                         }
-                        None => this.settings.accent_bad = !typed.trim().is_empty(),
+                        // Nothing typed (a lone `#` included): the theme's own accent, as an empty `accent=` means.
+                        // Nothing else updates the field on this path: it is emptied here.
+                        None if matches!(typed.trim(), "" | "#") => {
+                            this.settings.accent_bad = false;
+                            this.set_prefs(|p| p.accent = String::new(), window, cx);
+                            accent.update(cx, |f, cx| f.set("", cx));
+                            window.focus(&this.settings.focus);
+                        }
+                        None => this.settings.accent_bad = true,
                     }
                     cx.notify();
                 }
@@ -491,7 +500,7 @@ impl Shell {
     }
 
     /// Changes the settings with `change`: applied at once, saved, the window restyled.
-    fn set_prefs(&mut self, change: impl FnOnce(&mut Prefs), window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_prefs(&mut self, change: impl FnOnce(&mut Prefs), window: &mut Window, cx: &mut Context<Self>) {
         let mut prefs = self.prefs.clone();
         change(&mut prefs);
         let prefs = Prefs::parse(&prefs.to_text());
@@ -504,10 +513,20 @@ impl Shell {
 
     /// Keeps `accent` (`#rrggbb`, empty: the theme's) and shows it in the field.
     fn set_accent(&mut self, accent: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.accent_bad = false;
         self.set_prefs(|p| p.accent = accent, window, cx);
-        if let Some(field) = &self.settings.accent {
-            let kept = self.prefs.accent.clone();
+        self.show_accent(window, cx);
+    }
+
+    /// The hex field shows the accent kept, after it changed elsewhere (a swatch, the keys, the palette, its preview
+    /// and Escape); unless it is being typed in. Other settings never touch it: a colour typed and not yet entered stays.
+    pub(super) fn show_accent(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(field) = self.settings.accent.clone() else { return };
+        if field.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        self.settings.accent_bad = false;
+        let kept = self.prefs.accent.clone();
+        if field.read(cx).text() != kept {
             field.update(cx, |f, cx| f.set(&kept, cx));
         }
     }
@@ -1117,28 +1136,38 @@ impl Shell {
         let Some(field) = self.settings.accent.clone() else { return div() };
         let (typing, typed) = (field.focus_handle(cx).is_focused(window), field.read(cx).text().to_string());
         let dot = |c: gpui::Hsla| div().flex_none().size(t.px(14.)).rounded_full().bg(c).border_1().border_color(t.border);
-        let frame = widgets::field_frame("settings-accent-field", field, typing, typed.is_empty(), "#rrggbb", t).flex_none().w(t.px(120.));
-        let said = match (self.settings.accent_bad, self.prefs.accent_rgb()) {
-            (true, _) => Some(tr("Not a colour: type #rrggbb or #rgb.", "Pas une couleur : tapez #rrggbb ou #rgb.").to_string()),
-            (false, Some(_)) if crate::ui::theme::hex(t.accent) != self.prefs.accent => Some(format!(
-                "{} {}{}",
-                tr("Shown as", "Affichée en"),
-                crate::ui::theme::hex(t.accent),
-                tr(", so that links and tags read on this theme.", ", pour que liens et tags se lisent sur ce thème.")
-            )),
-            _ => None,
-        };
-        div()
+        let frame = widgets::field_frame("settings-accent-field", field, typing, typed.is_empty(), "#rrggbb", t).flex_none().w(t.px(120.)).font_family(t.mono);
+        let moved = self.accent_moved();
+        let said = self.accent_note();
+        // The note on a line of its own, as wide as the row: beside the field in a wrapping row, gpui 0.2 measured it
+        // unbounded and cut it in a narrow window (see `render_setting`).
+        let fields = div()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap_2()
             .child(frame)
             .when_some(hex_color(&typed), |d, rgb| d.child(dot(gpui::rgb(rgb).into()).debug_selector(|| "settings-accent-typed".into())))
-            .when(self.prefs.accent_rgb().is_some() && said.is_some() && !self.settings.accent_bad, |d| d.child(dot(t.accent)))
-            .children(said.map(|said| {
-                div().debug_selector(|| "settings-accent-said".into()).text_size(t.font_small()).text_color(t.soft).child(said)
-            }))
+            .when(moved && !self.settings.accent_bad, |d| d.child(dot(t.accent).debug_selector(|| "settings-accent-shown".into())));
+        div().w_full().min_w_0().flex().flex_col().gap_1().child(fields).children(said.map(|said| {
+            div().debug_selector(|| "settings-accent-said".into()).w_full().min_w_0().text_size(t.font_small()).text_color(t.soft).child(said)
+        }))
+    }
+
+    /// The accent typed (not a preset: every theme moves those, and says nothing) is shown visibly otherwise.
+    fn accent_moved(&self) -> bool {
+        let preset = ACCENTS.iter().any(|a| write_hex(a.0) == self.prefs.accent);
+        self.prefs.accent_rgb().filter(|_| !preset).is_some_and(|rgb| crate::ui::theme::visibly_moved(gpui::rgb(rgb).into(), self.theme.accent))
+    }
+
+    /// The line under the hex field, if it has one: what is typed is no colour, or the colour shown and why.
+    pub(super) fn accent_note(&self) -> Option<String> {
+        if self.settings.accent_bad {
+            return Some(tr("Not a colour: type #rrggbb or #rgb.", "Pas une couleur : tapez #rrggbb ou #rgb.").to_string());
+        }
+        self.accent_moved().then(|| {
+            let shown = crate::ui::theme::hex(self.theme.accent);
+            format!("{} {shown}{}", tr("Shown as", "Affichée en"), tr(", so that links and tags read on this theme and stand out from the text.", ", pour que liens et tags se lisent sur ce thème et se distinguent du texte."))
+        })
     }
 
     /// The themes as cards that show their colours: the page, its text and its accent; the default shows
