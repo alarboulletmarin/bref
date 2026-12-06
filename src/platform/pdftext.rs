@@ -37,21 +37,23 @@ pub fn stamp(pdf: &Path) -> Option<Stamp> {
     Some((meta.len(), modified))
 }
 
-/// Where the text of `pdf`, as it is at `stamp`, is cached.
-pub fn cached_path(pdf: &Path, (size, modified): Stamp) -> PathBuf {
-    config::cache_dir().join("pdf-text").join(pdftext::cache_name(&pdf.to_string_lossy(), size, modified))
+/// Where the text of `pdf`, as it is at `stamp`, is cached; `None` when there is no cache folder.
+pub fn cached_path(pdf: &Path, (size, modified): Stamp) -> Option<PathBuf> {
+    Some(config::cache_dir()?.join("pdf-text").join(pdftext::cache_name(&pdf.to_string_lossy(), size, modified)))
 }
 
 /// The text of `pdf` (pages separated by `\f`): from the cache when it has this very file, otherwise
-/// read by `program`, stopped after `timeout`, then cached.
+/// read by `program`, stopped after `timeout`, then cached. With no cache folder it is read each time.
 pub fn text(program: &OsStr, pdf: &Path, stamp: Stamp, timeout: Duration) -> Result<String, Failure> {
     let cache = cached_path(pdf, stamp);
-    if let Ok(text) = fs::read_to_string(&cache) {
+    if let Some(text) = cache.as_ref().and_then(|cache| fs::read_to_string(cache).ok()) {
         return Ok(text);
     }
     let text = run(program, pdf, timeout)?;
     // A cache that cannot be written only costs a second reading.
-    let _ = cache.parent().map_or(Ok(()), fs::create_dir_all).and_then(|_| vault::write(&cache, &text));
+    if let Some(cache) = cache {
+        let _ = cache.parent().map_or(Ok(()), fs::create_dir_all).and_then(|_| vault::write(&cache, &text));
+    }
     Ok(text)
 }
 
@@ -124,7 +126,7 @@ mod tests {
         let stamp = stamp(&pdf).unwrap();
         let program = fake(root.as_path(), r"printf 'page one\n\fpage two\n\f'");
         assert_eq!(text(program.as_os_str(), &pdf, stamp, TIMEOUT).unwrap(), "page one\n\u{c}page two\n\u{c}");
-        assert!(cached_path(&pdf, stamp).is_file());
+        assert!(cached_path(&pdf, stamp).unwrap().is_file());
         // Cached: the program is no longer needed.
         assert_eq!(text(OsStr::new("bref-no-such-program"), &pdf, stamp, TIMEOUT).unwrap(), "page one\n\u{c}page two\n\u{c}");
         // Nothing was written next to the PDF.

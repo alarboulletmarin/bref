@@ -46,6 +46,7 @@ The vault search also looks inside the vault's PDFs, with the same options.
 - Each PDF is read once, in the background, the first time the vault search is shown. A PDF that changes is read again. The count line says how many are still to read.
 - The text is kept in Bref's cache folder, one file per PDF. Nothing is written in the vault.
 - It needs poppler's `pdftotext` (see [Install](install.md#searching-inside-pdfs)). Without it, Bref says so once, and the notes are still searched.
+- Poppler installed while Bref is open is used after Bref restarts.
 - A scanned PDF with no text layer has no words to find.
 - A PDF that cannot be read in 20 seconds, or not at all, is left out until it changes.
 

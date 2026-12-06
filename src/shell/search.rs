@@ -13,6 +13,12 @@ use field::{Field, FieldEvent};
 use gpui::{HighlightStyle, ScrollStrategy, StyledText, Task, UniformListScrollHandle, uniform_list};
 use crate::logic::search::{Hit, Swap};
 
+/// Width of the page of a PDF's match, before its text: `p. 999` in IBM Plex Mono at 11 px (0.6 em a
+/// character), so that the excerpts of one PDF stay aligned from page 1 to page 999.
+const PAGE_WIDTH: f32 = 40.;
+/// Characters of excerpt the page column takes beyond a line number's 22 px (6.5 px a character).
+const PAGE_EXTRA: usize = 3;
+
 /// The notes where the search was found, each with its matches.
 pub(super) struct Group {
     path: PathBuf,
@@ -65,16 +71,19 @@ impl VaultFind {
         group.hits.iter().enumerate().filter(|(_, hit)| !self.dismissed.contains(&(group.path.clone(), hit.at.start)))
     }
 
-    /// The rows as listed: each note that still has a match, then its matches unless folded.
+    /// The rows as listed: each note that still has a match, then its matches unless folded; the PDFs come
+    /// last, under their title.
     fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
+        let mut titled = false;
         for (g, group) in self.groups.iter().enumerate() {
             let kept: Vec<usize> = self.kept(group).map(|(h, _)| h).collect();
             if kept.is_empty() {
                 continue;
             }
-            if group.pages.is_some() && !rows.contains(&Row::Pdfs) {
+            if group.pages.is_some() && !titled {
                 rows.push(Row::Pdfs);
+                titled = true;
             }
             rows.push(Row::Note(g));
             if !self.folded.contains(&group.path) {
@@ -82,6 +91,19 @@ impl VaultFind {
             }
         }
         rows
+    }
+
+    /// The selection kept on a row the keys can use: within the rows, and never on the title over the PDFs,
+    /// which is not a stop. Past it the way the keys went (`forward`), or onto the first PDF when nothing is
+    /// above it.
+    fn land(&mut self, forward: bool) {
+        let rows = self.rows();
+        let last = rows.len().saturating_sub(1);
+        self.sel = self.sel.min(last);
+        // The title is always followed by a PDF's header, so the row after it exists.
+        if rows.get(self.sel) == Some(&Row::Pdfs) {
+            self.sel = if forward || self.sel == 0 { (self.sel + 1).min(last) } else { self.sel - 1 };
+        }
     }
 
     /// Matches and notes listed.
@@ -204,7 +226,7 @@ impl Shell {
                 if let Some(find) = &mut this.vault_find {
                     find.groups = groups;
                     find.busy = None;
-                    find.sel = find.sel.min(find.rows().len().saturating_sub(1));
+                    find.land(true);
                 }
                 cx.notify();
             })
@@ -218,6 +240,7 @@ impl Shell {
         let Some(find) = &mut self.vault_find else { return };
         let last = find.rows().len().saturating_sub(1);
         find.sel = if forward { (find.sel + 1).min(last) } else { find.sel.saturating_sub(1) };
+        find.land(forward);
         find.scroll.scroll_to_item(find.sel, ScrollStrategy::Center);
         cx.notify();
     }
@@ -242,7 +265,8 @@ impl Shell {
             Row::Hit(g, h) => {
                 let (path, at, swap, pdf) = (find.groups[g].path.clone(), find.groups[g].hits[h].at.start, find.swap(cx), find.groups[g].pages.is_some());
                 if !path.is_file() {
-                    return self.say(Tone::Failed, format!("{} {}", tr("This note is no longer there:", "Cette note n'est plus là :"), vault::shown(&path)), cx);
+                    let gone = if pdf { tr("This PDF is no longer there:", "Ce PDF n'est plus là :") } else { tr("This note is no longer there:", "Cette note n'est plus là :") };
+                    return self.say(Tone::Failed, format!("{gone} {}", vault::shown(&path)), cx);
                 }
                 self.open(&path, window, cx);
                 // A PDF opens in the system's application.
@@ -259,7 +283,7 @@ impl Shell {
         if let Some(find) = &mut self.vault_find {
             let key = (find.groups[g].path.clone(), find.groups[g].hits[h].at.start);
             find.dismissed.insert(key);
-            find.sel = find.sel.min(find.rows().len().saturating_sub(1));
+            find.land(true);
         }
         cx.notify();
     }
@@ -303,7 +327,14 @@ impl Shell {
             || self.pdfs.docs().iter().map(|doc| crate::logic::search::hits(&doc.body, &swap).len()).sum(),
             |find| find.pdf_counts().0,
         );
-        let untouched = (in_pdfs > 0).then(|| format!("{in_pdfs} {}", tr("matches in PDFs are not replaced", "passages dans des PDF ne sont pas remplacés")));
+        let untouched = (in_pdfs > 0).then(|| {
+            let left = crate::lang::plural(
+                in_pdfs,
+                ("match in PDFs is not replaced", "passage dans des PDF n'est pas remplacé"),
+                ("matches in PDFs are not replaced", "passages dans des PDF ne sont pas remplacés"),
+            );
+            format!("{in_pdfs} {left}")
+        });
         if count == 0 {
             let nothing = tr("Nothing to replace in the vault", "Rien à remplacer dans le coffre");
             return self.say(Tone::Info, untouched.map_or_else(|| nothing.to_string(), |untouched| format!("{nothing} · {untouched}")), cx);
@@ -475,7 +506,7 @@ impl Shell {
             let in_notes = crate::lang::plural(notes, ("note", "note"), ("notes", "notes"));
             let mut said = format!("{hits} {matches} · {notes} {in_notes}");
             if pdfs > 0 {
-                said += &format!(" · {pdfs} PDF");
+                said += &format!(" · {pdfs} {}", crate::lang::plural(pdfs, ("PDF", "PDF"), ("PDFs", "PDF")));
             }
             if waiting > 0 {
                 said += &format!(" · {} {waiting}", tr("to read:", "à lire :"));
@@ -600,6 +631,8 @@ impl Shell {
                 }
                 Row::Hit(g, h) => {
                     let (group, hit) = (&find.groups[g], &find.groups[g].hits[h]);
+                    // A PDF's page takes a column of fixed width, wider than a line number: its text has that less room.
+                    let room = if group.pages.is_some() { room.saturating_sub(PAGE_EXTRA) } else { room };
                     let shown = group.body[hit.at.start..hit.at.end.min(hit.span.end)].chars().count();
                     let (text, at) = crate::logic::search::excerpt(&group.body, hit, room.saturating_sub(shown + 3).clamp(3, 40));
                     let marked = StyledText::new(text).with_highlights([(at, HighlightStyle { background_color: Some(t.selection), ..Default::default() })]);
@@ -620,7 +653,7 @@ impl Shell {
                         .text_size(t.px(12.5))
                         .hover(|s| s.bg(t.hover))
                         .when(chosen, |d| d.bg(t.code_bg))
-                        .child(div().flex_none().min_w(t.px(22.)).font_family(t.mono).text_size(t.px(11.)).text_color(t.soft).child(match &group.pages {
+                        .child(div().debug_selector(move || format!("vault-line-{i}")).flex_none().when_else(group.pages.is_some(), |d| d.w(t.px(PAGE_WIDTH)), |d| d.min_w(t.px(22.))).font_family(t.mono).text_size(t.px(11.)).text_color(t.soft).child(match &group.pages {
                             Some(pages) => format!("{} {}", tr("p.", "p."), crate::logic::pdftext::page_at(pages, hit.at.start)),
                             None => hit.line.to_string(),
                         }))

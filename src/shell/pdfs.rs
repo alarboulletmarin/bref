@@ -31,6 +31,9 @@ pub(super) struct Pdfs {
     queue: VecDeque<(PathBuf, Stamp)>,
     /// The PDFs were compared with the disk since the vault last changed.
     surveyed: bool,
+    /// Bumped each time the vault changes on disk: a survey that started before the last change is not
+    /// enough, another one follows.
+    changes: u64,
     /// The survey or the reading in progress; one at a time.
     busy: Option<Task<()>>,
     /// The program is not installed: said once, then nothing more is tried.
@@ -49,6 +52,7 @@ impl Default for Pdfs {
             failed: HashMap::new(),
             queue: VecDeque::new(),
             surveyed: false,
+            changes: 0,
             busy: None,
             missing: false,
             version: 0,
@@ -71,9 +75,11 @@ impl Pdfs {
         self.queue.len() + usize::from(self.busy.is_some() && self.surveyed)
     }
 
-    /// The vault changed on disk: compare the PDFs with it again.
+    /// The vault changed on disk: compare the PDFs with it again, even if a comparison is running (it
+    /// started from the list of files before the change).
     pub fn stale(&mut self) {
         self.surveyed = false;
+        self.changes += 1;
     }
 }
 
@@ -95,6 +101,7 @@ impl Shell {
         }
         if !self.pdfs.surveyed {
             let paths: Vec<PathBuf> = self.images.iter().filter(|path| is_pdf(path)).cloned().collect();
+            let started = self.pdfs.changes;
             let known: HashMap<PathBuf, Stamp> = (self.pdfs.docs.iter().map(|doc| (doc.path.clone(), doc.stamp))).chain(self.pdfs.failed.iter().map(|(path, stamp)| (path.clone(), *stamp))).collect();
             let work = cx.background_executor().spawn(async move {
                 let changed = paths.iter().filter_map(|path| reader::stamp(path).filter(|stamp| known.get(path) != Some(stamp)).map(|stamp| (path.clone(), stamp))).collect::<VecDeque<_>>();
@@ -110,7 +117,8 @@ impl Shell {
                     if pdfs.docs.len() != before {
                         pdfs.version += 1;
                     }
-                    (pdfs.queue, pdfs.surveyed, pdfs.busy) = (changed, true, None);
+                    // A change noticed while it ran leaves the PDFs to compare again: the next step does.
+                    (pdfs.queue, pdfs.surveyed, pdfs.busy) = (changed, pdfs.changes == started, None);
                     this.vault_search(cx);
                     cx.notify();
                 })
