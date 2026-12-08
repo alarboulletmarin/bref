@@ -146,13 +146,132 @@ pub const THEMES: &[(&str, [u32; 7])] = &[
     ("Gruvbox Light", [0xfbf1c7, 0x3c3836, 0x928374, 0xb57614, 0xf2e5bc, 0xf9f5d7, 0xd5c4a1]),
 ];
 
+/// The least lightness apart (`lightness_apart`) between a grey or near-text accent and the text: links and tags must
+/// not look like text.
+const ACCENT_FROM_TEXT: f32 = 1.3;
+
+/// Links and tags in `accent` are told from body text in `text`: by lightness (`ACCENT_FROM_TEXT`), or by a clear
+/// colour where the text has little colour or another hue (a pink on Nord's light grey is as light as its text, a
+/// red on Catppuccin Latte's dark grey about as dark as its text, and both plainly not text). A near-black is never
+/// told, even far darker than the text: in thin dark strokes a hue hardly shows (a dark red reads as black), and a
+/// black link beside dark grey text reads as text. A grey has no colour at all.
+fn told_from_text(accent: Hsla, text: Hsla) -> bool {
+    let turn = (accent.h - text.h).abs();
+    let hue_apart = turn.min(1. - turn) >= 0.08;
+    let by_colour = luminance(accent) >= 0.05 && chroma(accent) >= 0.25 && (chroma(text) < 0.1 || hue_apart);
+    let near_black = luminance(accent) < 0.02;
+    !near_black && (lightness_apart(accent, text) >= ACCENT_FROM_TEXT || by_colour)
+}
+
+/// How far apart two colours are in lightness: a contrast ratio with more glare than WCAG's (0.1 for 0.05), which
+/// counts differences among dark colours for less, as the eye does.
+fn lightness_apart(a: Hsla, b: Hsla) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.1) / (a.min(b) + 0.1)
+}
+
+/// How colourful `c` is: its strongest channel minus its weakest, from 0 (a grey) to 1.
+fn chroma(c: Hsla) -> f32 {
+    let c = c.to_rgb();
+    c.r.max(c.g).max(c.b) - c.r.min(c.g).min(c.b)
+}
+
+/// The accent `shown` differs visibly from the one `typed`: in lightness (1.5:1), in saturation (raised or lowered
+/// to tell the theme's tints apart; the lightness search keeps it), or by a colour it did not have (an off-white
+/// darkened to a cream: its HSL saturation is already full). The settings row then says which colour is shown; the
+/// small shift every theme makes to reach 4.5:1 is not worth a line, nor a pure colour made lighter, and so paler.
+pub fn visibly_moved(typed: Hsla, shown: Hsla) -> bool {
+    contrast(typed, shown) >= 1.5 || (typed.s - shown.s).abs() >= 0.15 || chroma(shown) - chroma(typed) >= 0.15
+}
+
+/// The accents offered over any theme ("Accent" setting): eight hues spread around the wheel, mid-light. A theme can
+/// move them, darker on a light page and lighter on a dark one, to read at 4.5:1; the settings row says nothing
+/// about that for a preset. (`0xrrggbb`, its name.)
+pub const ACCENTS: [(u32, fn() -> &'static str); 8] = [
+    (0xe5484d, || tr("Red", "Rouge")),
+    (0xf76b15, || tr("Orange", "Orange")),
+    (0xe2a336, || tr("Yellow", "Jaune")),
+    (0x30a46c, || tr("Green", "Vert")),
+    (0x12a594, || tr("Teal", "Sarcelle")),
+    (0x0090ff, || tr("Blue", "Bleu")),
+    (0x8e4ec6, || tr("Purple", "Violet")),
+    (0xd6409f, || tr("Pink", "Rose")),
+];
+
 impl Theme {
-    /// The chosen theme; failing that, Bref's one matching the system appearance.
+    /// The chosen theme; failing that, Bref's one matching the system appearance. With an accent of the user's
+    /// own, the nearest shade of it that keeps the tints of the theme apart and links told from the text
+    /// (`Theme::distinct`): its nearest lightness, else the same hue more or less vivid, else black or white; when no
+    /// shade does both, the nearest that keeps the tints apart.
     pub fn of(prefs: &Prefs, appearance: WindowAppearance) -> Self {
+        let Some(typed) = prefs.accent_rgb().map(|c| Hsla::from(rgb(c))) else {
+            return Self::with(prefs, appearance, None);
+        };
+        // ponytail: each candidate is a whole theme, about 8 µs in a release build. A pass tries at most 6 saturations
+        // × 51 lightnesses (the steps that stay strictly between 0 and 1) plus black and white, and there are two passes:
+        // 616 themes, and the typed colour as a last resort, a few milliseconds at most. A grey has a single saturation
+        // (106 at most), a fully vivid colour three.
+        // Most accents fit within the first steps. Paid whenever the theme is rebuilt: at startup, on a setting
+        // change, when the system turns light or dark, while the palette's preview moves, and when capture opens. If
+        // it ever runs per frame, cache the result by (theme, accent), or check the tints without building whole
+        // themes.
+        // 0, −2 %, +2 %, −4 %… of lightness: the closest that works wins. When no lightness does, the same hue more
+        // vivid (a purple made pale to read on Nord comes near its grey text), then less (orange on Solarized Dark's
+        // teal blends toward the same grey at any lightness).
+        let near = |l: f32| (0..=100).map(move |i| l + if i % 2 == 0 { 1. } else { -1. } * ((i + 1) / 2) as f32 * 0.02);
+        // Each saturation once: a vivid colour is clamped at 1 and a grey stays at 0, whatever the factor.
+        let mut saturations: Vec<f32> = Vec::new();
+        for by in [1., 1.25, 1.5, 2., 0.8, 0.6] {
+            let s = (typed.s * by).min(1.);
+            if !saturations.iter().any(|kept| (kept - s).abs() < 0.005) {
+                saturations.push(s);
+            }
+        }
+        // Black and white come last, left out of the steps (which land on them from a lightness of 0.5, a pure colour's)
+        // unless typed: they have no hue left, so every shade of the typed one is tried first.
+        let shades = move || {
+            let saturations = saturations.clone();
+            saturations
+                .into_iter()
+                .flat_map(move |s| near(typed.l).filter(move |l| *l == typed.l || (0.005..=0.995).contains(l)).map(move |l| Hsla { l, s, ..typed }))
+                .chain([0., 1.].map(|l| Hsla { l, ..typed }))
+        };
+        let fits = |c: Hsla, all: bool| Some(Self::with(prefs, appearance, Some(c))).filter(|t| if all { t.distinct() } else { t.tints_apart() });
+        // When no shade is both apart in its tints and told from the text (a grey on Solarized Dark, whose text is a
+        // mid-grey), the tints apart come first: the underline and the tag's ground still mark links and tags. The
+        // typed colour when nothing works.
+        shades()
+            .find_map(|c| fits(c, true))
+            .or_else(|| shades().find_map(|c| fits(c, false)))
+            .unwrap_or_else(|| Self::with(prefs, appearance, Some(typed)))
+    }
+
+    /// The tints drawn from the accent tell apart on the page: the open row on the sheet, the selection from the
+    /// open row, the commented passage under the caret from the others. And links and tags, written in the accent,
+    /// are told from the text (a near-black accent on a light theme). The themes' own accents all do; a typed one
+    /// may not, since these are shares of one colour.
+    fn distinct(&self) -> bool {
+        self.tints_apart() && told_from_text(self.accent, self.text)
+    }
+
+    /// The tints part of `distinct`: open row, selection and commented passage tell apart on the page.
+    fn tints_apart(&self) -> bool {
+        let over = |c: Hsla| blend(Hsla { a: 1., ..c }, self.bg, c.a);
+        let (open, picked) = (over(self.pill_tint()), over(self.selection));
+        let active = over(crate::ui::widgets::passage_tint(*self, true));
+        contrast(open, self.bg) >= 1.03 && contrast(picked, open) >= 1.02 && contrast(active, open) >= 1.03 && contrast(active, picked) >= 1.02
+    }
+
+    /// The theme with `custom` in place of its accent.
+    fn with(prefs: &Prefs, appearance: WindowAppearance, custom: Option<Hsla>) -> Self {
         let dark = matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark);
         let system = &THEMES[if dark { 0 } else { 1 }];
         let (_, colors) = THEMES.iter().find(|t| t.0 == prefs.theme).unwrap_or(system);
         let [bg, text, dim, accent, code_bg, panel, border] = colors.map(|c| Hsla::from(rgb(c)));
+        // An accent of the user's own replaces the theme's before anything is drawn from it. One close to the page
+        // (a pale yellow on a light theme) is first taken to 3:1 on it, as a line that must be seen: the selection
+        // and the open pill are tinted with it and would not show otherwise. The rest is the theme's own rules.
+        let accent = custom.map_or(accent, |c| reach(c, bg, 3.));
         let ground = ground_of(bg);
         // What the ground looks like once translucent, over the brightest and the darkest desktop: what is written on
         // it must read on both. Opaque, they are the ground itself and nothing changes.
@@ -178,12 +297,20 @@ impl Theme {
         // Links and tags are written in the accent: it must read like text, selected too.
         // It also reads on the ground and in an open pill (10 % of itself over the page or the ground).
         // The pill takes its tint from the accent it holds, so it is read again from the accent made legible, until it settles.
-        let accent_read = (0..4).fold(accent, |a, _| {
-            let pills = [bg, ground, seen[0], seen[1]].map(|under| blend(a, under, 0.1));
-            picked.iter().chain(&grounds).chain(&pills).fold(a, |c, b| legible(c, *b))
-        });
+        // Up to eight rounds, until it settles: four did for the themes' own accents, not for every typed one.
+        let mut accent_read = accent;
+        for _ in 0..8 {
+            let pills = [bg, ground, seen[0], seen[1]].map(|under| blend(accent_read, under, 0.1));
+            let next = picked.iter().chain(&grounds).chain(&pills).fold(accent_read, |c, b| legible(c, *b));
+            if next == accent_read {
+                break;
+            }
+            accent_read = next;
+        }
         // Strings and numbers take the accent shifted in hue, to match each theme without a palette of their own.
-        let code = |by: f32| [bg, code_bg].iter().fold(Hsla { h: (accent_read.h + by).fract(), ..accent_read }, |c, b| legible(c, *b));
+        // A grey accent has no hue to shift: the code takes some colour so that strings and numbers still differ.
+        let hued = Hsla { s: if accent_read.s < 0.15 { 0.5 } else { accent_read.s }, ..accent_read };
+        let code = |by: f32| [bg, code_bg].iter().fold(Hsla { h: (hued.h + by).fract(), ..hued }, |c, b| legible(c, *b));
         Self {
             bg,
             text,
@@ -404,6 +531,111 @@ mod tests {
     use super::*;
     use gpui::WindowAppearance;
 
+    /// Accents that push the rules to their limits: very pale, very dark, white, black, grey (no hue), pure red.
+    const EXTREMES: [&str; 6] = ["#ffff99", "#111111", "#ffffff", "#000000", "#808080", "#ff0000"];
+
+    /// Every theme with its own accent, then with each preset and each extreme accent over it: (what, prefs).
+    fn looks() -> Vec<(String, Prefs)> {
+        let accents = std::iter::once(String::new()).chain(ACCENTS.iter().map(|a| crate::logic::prefs::write_hex(a.0))).chain(EXTREMES.map(String::from));
+        let accents: Vec<String> = accents.collect();
+        THEMES
+            .iter()
+            .flat_map(|(name, _)| accents.iter().map(move |accent| (format!("{name} {accent}").trim().to_string(), Prefs::parse(&format!("theme={name}\naccent={accent}\n")))))
+            .collect()
+    }
+
+    /// A custom accent takes the place of the theme's, and the theme's own comes back when it is cleared.
+    #[test]
+    fn a_custom_accent_replaces_the_themes() {
+        let look = |text: &str| Theme::of(&Prefs::parse(text), WindowAppearance::Light);
+        let own = look("theme=Nord\n");
+        let blue = look("theme=Nord\naccent=#0090ff\n");
+        assert_ne!(own.accent, blue.accent);
+        assert!((blue.accent.h - Hsla::from(rgb(0x0090ff)).h).abs() < 0.01, "the hue typed is kept");
+        assert!(look("theme=Nord\naccent=#gggggg\n") == own, "a broken value is the theme's accent");
+        // The same accent survives a theme change, and each theme makes it read on its page.
+        for name in ["Bref Light", "Bref Dark", "Gruvbox Light"] {
+            let t = look(&format!("theme={name}\naccent=#0090ff\n"));
+            assert!((t.accent.h - blue.accent.h).abs() < 0.01 && contrast(t.accent, t.bg) >= 4.5, "{name}");
+        }
+        // A near-black accent on a light theme: links and tags are still told from the text, so they are no longer
+        // black (black is 1.34:1 from Bref Light's text by WCAG's measure, which is not enough to tell them in thin
+        // strokes).
+        for accent in ["#111111", "#000000", "#26231f"] {
+            let t = look(&format!("theme=Bref Light\naccent={accent}\n"));
+            assert!(lightness_apart(t.accent, t.text) >= ACCENT_FROM_TEXT, "{accent}: {:.2} from the text", lightness_apart(t.accent, t.text));
+        }
+        let alike: Vec<String> = looks()
+            .into_iter()
+            .filter(|l| !l.1.accent.is_empty())
+            .map(|(name, prefs)| (name, Theme::of(&prefs, WindowAppearance::Light)))
+            .filter(|(_, t)| !told_from_text(t.accent, t.text))
+            // The one known exception, checked below: a grey accent on a theme whose text is itself a mid-grey.
+            .filter(|(name, _)| !(name.starts_with("Solarized Dark") && ["#111111", "#ffffff", "#000000", "#808080"].iter().any(|g| name.ends_with(g))))
+            .map(|(name, t)| format!("{name}: links {} look like the text {} ({:.2})", hex(t.accent), hex(t.text), lightness_apart(t.accent, t.text)))
+            .collect();
+        assert!(alike.is_empty(), "{}", alike.join("\n"));
+        // That exception is real: no lightness of a grey keeps both the tints apart and the links told from
+        // Solarized Dark's grey text, so the tints win (the underline and the tag's ground still mark links and tags).
+        let solarized = Prefs::parse("theme=Solarized Dark\n");
+        let grey = |i: i32| Theme::with(&solarized, WindowAppearance::Light, Some(Hsla { h: 0., s: 0., l: i as f32 / 100., a: 1. }));
+        assert!((0..=100).any(|i| grey(i).tints_apart()), "some greys keep the tints apart: the text rule is what refuses them");
+        for i in 0..=100 {
+            let t = Theme::with(&solarized, WindowAppearance::Light, Some(Hsla { h: 0., s: 0., l: i as f32 / 100., a: 1. }));
+            assert!(!(t.tints_apart() && told_from_text(t.accent, t.text)), "a grey of lightness {i} % would fit: {}", hex(t.accent));
+        }
+        let grey = Theme::of(&Prefs::parse("theme=Solarized Dark\naccent=#808080\n"), WindowAppearance::Light);
+        assert!(grey.tints_apart(), "the tints apart come first");
+        // The rule. A grey too near the text is refused; so is a dark colour, whose hue hardly shows in thin text.
+        let c = |rgb: u32| Hsla::from(gpui::rgb(rgb));
+        let (dark_text, nord_text) = (c(0x26231f), c(0xd8dee9));
+        for (rgb, text) in [(0x111111, dark_text), (0xc8ccd4, nord_text), (0x400000, dark_text), (0x000040, dark_text), (0x2a0000, dark_text)] {
+            assert!(!told_from_text(c(rgb), text), "#{rgb:06x} would pass for text");
+        }
+        assert!(contrast(c(0x000000), dark_text) > 1.3 && !told_from_text(c(0x000000), dark_text), "black passes for Bref Light's text");
+        // A near-black passes for text even far darker than it: on Gruvbox Light's #3c3836 too.
+        assert!(lightness_apart(c(0x211100), c(0x3c3836)) >= ACCENT_FROM_TEXT && !told_from_text(c(0x211100), c(0x3c3836)));
+        // A clear colour is told by its hue alone, at a lightness near the text's: light on Nord, mid-dark on
+        // Catppuccin Latte.
+        for (rgb, text) in [(0xffb3e6, nord_text), (0xffc8a0, nord_text), (0xa5171c, c(0x4c4f69))] {
+            assert!(lightness_apart(c(rgb), text) < ACCENT_FROM_TEXT && told_from_text(c(rgb), text), "#{rgb:06x}");
+        }
+        // Dark saturated accents typed on a light theme end up a colour clear enough to be told from its text, never
+        // a near-black, whether the text is near-black (Bref Light) or a dark grey a near-black could pass
+        // (Gruvbox Light, Catppuccin Latte).
+        for (theme, accent) in ["Bref Light", "Gruvbox Light", "Catppuccin Latte"].iter().flat_map(|th| ["#400000", "#000040", "#2a0000", "#402000", "#003040"].map(|a| (*th, a))) {
+            let t = look(&format!("theme={theme}\naccent={accent}\n"));
+            assert!(told_from_text(t.accent, t.text) && chroma(t.accent) > 0.2 && luminance(t.accent) >= 0.02, "{theme} {accent}: shown {}", hex(t.accent));
+        }
+        // A hued accent is never turned into black or white while a shade of its hue fits.
+        for (name, prefs) in looks().into_iter().filter(|l| l.1.accent_rgb().is_some_and(|rgb| chroma(Hsla::from(gpui::rgb(rgb))) > 0.2)) {
+            let t = Theme::of(&prefs, WindowAppearance::Light);
+            assert!(chroma(t.accent) > 0.05, "{name}: shown as the colourless {}", hex(t.accent));
+        }
+        // A grey accent: strings and numbers still differ from the text and from each other.
+        for (name, _) in THEMES {
+            let t = look(&format!("theme={name}\naccent=#808080\n"));
+            assert!(t.string != t.text && t.number != t.text && t.string != t.number, "{name}");
+        }
+    }
+
+    /// The settings row speaks when the accent shown is visibly not the one typed, not for the usual shift.
+    #[test]
+    fn a_visible_move_is_said() {
+        let c = |rgb: u32| Hsla::from(gpui::rgb(rgb));
+        // Much darker: said. A step darker, as every theme does: not said.
+        assert!(visibly_moved(c(0xffff99), c(0x6b6b00)) && !visibly_moved(c(0x3e63dd), c(0x3a5cd0)));
+        // The same lightness, made far more vivid or duller: said.
+        assert!(visibly_moved(c(0x8a7f99), c(0x9b5cf0)) && visibly_moved(c(0xe5484d), c(0xa57a7c)));
+        assert!(!visibly_moved(c(0x123456), c(0x123456)));
+        // Only lighter, by less than 1.5:1, as a dark theme does to a pure red: not said, though less colourful.
+        let red = c(0xff0000);
+        assert!(!visibly_moved(red, Hsla { l: 0.6, ..red }) && contrast(red, Hsla { l: 0.6, ..red }) < 1.5);
+        // An off-white darkened to a cream, its HSL saturation full on both sides and under 1.5:1: said.
+        assert!(visibly_moved(c(0xfffaf0), c(0xffe9bd)) && contrast(c(0xfffaf0), c(0xffe9bd)) < 1.5);
+    }
+
+
     /// A font change is a theme change: views compare themes to know whether to redraw.
     #[test]
     fn fonts_are_part_of_the_theme() {
@@ -416,8 +648,8 @@ mod tests {
     /// callout read: at least 4.5:1 (WCAG AA).
     #[test]
     fn every_theme_reads() {
-        for (name, _) in THEMES {
-            let t = Theme::of(&Prefs::parse(&format!("theme={name}\n")), WindowAppearance::Light);
+        for (name, prefs) in looks() {
+            let t = Theme::of(&prefs, WindowAppearance::Light);
             // The window is cut into zones by `bg` and `panel` alone, with no line between them.
             assert!(contrast(t.bg, t.panel) >= 1.03, "{name}: bg and panel too close to tell the zones apart");
             assert!(contrast(t.soft, t.bg) >= 4.5 && contrast(t.soft, t.panel) >= 4.5, "{name}: soft");
@@ -443,9 +675,9 @@ mod tests {
     #[test]
     fn board_columns_stand_out() {
         let mut fails = Vec::new();
-        for (name, _) in THEMES {
+        for (name, prefs) in looks() {
             for look in [WindowAppearance::Light, WindowAppearance::Dark] {
-                let t = Theme::of(&Prefs::parse(&format!("theme={name}\n")), look);
+                let t = Theme::of(&prefs, look);
                 // A card is a `bg` sheet on the column: its edge is the column's own contrast. The check
                 // box's mark (drawn in `bg`) reads on its `accent` fill.
                 let (page, mark) = (contrast(t.code_bg, t.bg), contrast(t.bg, t.accent));
@@ -467,8 +699,8 @@ mod tests {
     #[test]
     fn every_pair_reads() {
         let mut fails = Vec::new();
-        for (name, _) in THEMES {
-            let t = Theme::of(&Prefs::parse(&format!("theme={name}\n")), WindowAppearance::Light);
+        for (name, prefs) in looks() {
+            let t = Theme::of(&prefs, WindowAppearance::Light);
             let (picked, picked_panel) = (over(t.selection, t.bg), over(t.selection, t.panel));
             let mut pairs = vec![
                 // Secondary text, and content that steps back (front matter, addresses, comments) in a code block too.
@@ -525,8 +757,8 @@ mod tests {
     #[test]
     fn hover_and_pressed_show() {
         let mut fails = Vec::new();
-        for (name, _) in THEMES {
-            let t = Theme::of(&Prefs::parse(&format!("theme={name}\n")), WindowAppearance::Light);
+        for (name, prefs) in looks() {
+            let t = Theme::of(&prefs, WindowAppearance::Light);
             let picked = over(t.selection, t.panel);
             for (what, under) in [("bg", t.bg), ("panel", t.panel), ("code", t.code_bg), ("selection", picked)] {
                 let (hover, pressed) = (over(t.hover, under), over(t.pressed, under));
@@ -546,8 +778,8 @@ mod tests {
     #[test]
     fn the_open_row_differs_from_the_selection() {
         let mut fails = Vec::new();
-        for (name, _) in THEMES {
-            let t = Theme::of(&Prefs::parse(&format!("theme={name}\n")), WindowAppearance::Light);
+        for (name, prefs) in looks() {
+            let t = Theme::of(&prefs, WindowAppearance::Light);
             let (open, picked) = (over(t.pill_tint(), t.bg), over(t.selection, t.bg));
             if contrast(open, t.bg) < 1.03 {
                 fails.push(format!("{name}: the open row does not show on the sheet ({:.3})", contrast(open, t.bg)));
@@ -563,8 +795,8 @@ mod tests {
     #[test]
     fn commented_passages_differ_from_the_selection() {
         let mut fails = Vec::new();
-        for (name, _) in THEMES {
-            let t = Theme::of(&Prefs::parse(&format!("theme={name}\n")), WindowAppearance::Light);
+        for (name, prefs) in looks() {
+            let t = Theme::of(&prefs, WindowAppearance::Light);
             let tint = |on| over(crate::ui::widgets::passage_tint(t, on), t.bg);
             let (quiet, active, picked) = (tint(false), tint(true), over(t.selection, t.bg));
             let ratios = [("quiet/sheet", contrast(quiet, t.bg), 1.03), ("active/quiet", contrast(active, quiet), 1.03), ("active/selection", contrast(active, picked), 1.02)];
@@ -586,8 +818,8 @@ mod tests {
     #[test]
     fn the_ground_shows_the_sheet_and_carries_text() {
         let mut fails = Vec::new();
-        for (name, _) in THEMES {
-            let t = Theme::of(&Prefs::parse(&format!("theme={name}\n")), WindowAppearance::Light);
+        for (name, prefs) in looks() {
+            let t = Theme::of(&prefs, WindowAppearance::Light);
             let line = format!("{name}: ground {} sheet {}", hex(t.ground), hex(t.bg));
             if contrast(t.ground, t.bg) < 1.03 {
                 fails.push(format!("{line}: the sheet does not show on the ground ({:.3})", contrast(t.ground, t.bg)));
@@ -609,8 +841,8 @@ mod tests {
         let check = |percent: u32| {
             let alpha = percent as f32 / 100.;
             let mut fails = Vec::new();
-            for (name, _) in THEMES {
-                let t = Theme::of(&Prefs { theme: name.to_string(), background: "translucent".into(), opacity: alpha, ..Prefs::parse("") }, WindowAppearance::Light);
+            for (name, prefs) in looks() {
+                let t = Theme::of(&Prefs { background: "translucent".into(), opacity: alpha, ..prefs }, WindowAppearance::Light);
                 assert_eq!(t.ground.a, alpha, "{name}: the ground carries the opacity");
                 for desk in [hsla(0., 0., 1., 1.), hsla(0., 0., 0., 1.)] {
                     let seen = blend(Hsla { a: 1., ..t.ground }, desk, alpha);
