@@ -92,6 +92,10 @@ The [user guide](book/src/introduction.md) covers everything. It is also publish
 
 Bug reports and small fixes are welcome. For a feature, open an issue first. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the map of the code, [ARCHITECTURE.md](ARCHITECTURE.md). For a security problem, see [SECURITY.md](SECURITY.md).
 
+## Support
+
+Bref is free and will stay free. If it is useful to you, you can [buy me a coffee on Ko-fi](https://ko-fi.com/andrealarboulletmarin).
+
 ## License
 
 [MIT](LICENSE)
