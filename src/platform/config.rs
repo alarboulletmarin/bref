@@ -85,6 +85,40 @@ fn config_dir() -> PathBuf {
     }
 }
 
+/// The user's cache folder, per platform, from `var` (an environment variable's value): only an absolute
+/// path counts. An empty or relative value is ignored, as the XDG rules ask (`XDG_CACHE_HOME` then falls back
+/// to `~/.cache`); none at all, and there is no cache, rather than one under the current folder (a vault).
+fn cache_base(windows: bool, macos: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let absolute = |key: &str| var(key).map(PathBuf::from).filter(|dir| dir.is_absolute());
+    if windows {
+        absolute("LOCALAPPDATA")
+    } else if macos {
+        absolute("HOME").map(|home| home.join("Library/Caches"))
+    } else {
+        absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|home| home.join(".cache")))
+    }
+}
+
+fn cache_from_environment() -> Option<PathBuf> {
+    cache_base(cfg!(windows), cfg!(target_os = "macos"), |key| env::var_os(key)).map(|dir| dir.join(FOLDER))
+}
+
+/// The app's cache folder (`bref` under the user's cache folder, per platform): what can be made again
+/// from the vault, never written in it. `None` when the environment names no absolute folder: nothing is
+/// cached then. Tests move it under their temporary folder (`isolate`).
+pub fn cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return match isolated_root() {
+        Some(root) => Some(root.join(".cache").join(FOLDER)),
+        None => cache_from_environment(),
+    };
+    #[cfg(not(test))]
+    {
+        static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        DIR.get_or_init(cache_from_environment).clone()
+    }
+}
+
 /// The user's home folder (`USERPROFILE` on Windows, `HOME` elsewhere).
 pub fn home() -> Option<PathBuf> {
     #[cfg(test)]
@@ -187,6 +221,24 @@ pub fn save_config(vault: &Path, recent: &[PathBuf]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cache_folder_is_absolute_or_none() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |key: &str| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| std::ffi::OsString::from(v));
+        let unix = |pairs| cache_base(false, false, env(pairs));
+        assert_eq!(unix(&[("XDG_CACHE_HOME", "/c"), ("HOME", "/h")]), Some(PathBuf::from("/c")));
+        // Empty or relative: ignored, the home's `.cache` instead.
+        assert_eq!(unix(&[("XDG_CACHE_HOME", ""), ("HOME", "/h")]), Some(PathBuf::from("/h/.cache")));
+        assert_eq!(unix(&[("XDG_CACHE_HOME", "rel/c"), ("HOME", "/h")]), Some(PathBuf::from("/h/.cache")));
+        // No absolute folder at all: no cache, never one under the current folder.
+        assert_eq!(unix(&[("XDG_CACHE_HOME", ""), ("HOME", "")]), None);
+        assert_eq!(unix(&[("HOME", "h")]), None);
+        assert_eq!(unix(&[]), None);
+        assert_eq!(cache_base(false, true, env(&[("HOME", "/h")])), Some(PathBuf::from("/h/Library/Caches")));
+        assert_eq!(cache_base(false, true, env(&[("HOME", "")])), None);
+        assert_eq!(cache_base(true, false, env(&[("LOCALAPPDATA", "")])), None);
+        assert_eq!(cache_base(true, false, env(&[])), None);
+    }
 
     #[test]
     fn isolation_moves_the_folders_and_never_uses_the_real_ones() {
